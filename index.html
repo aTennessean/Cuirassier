@@ -198,7 +198,10 @@ async function addFiles(files) {
   for (const [i, f] of list.entries()) {
     try {
       const buf = await f.arrayBuffer();
-      const m = { id: newId(), name: f.name.replace(/\.[^.]+$/, ''), artist: '', cover: null, order: Date.now() + i };
+      const tags = readTags(buf);
+      const cover = tags.pic ? await squareImage(tags.pic).catch(() => null) : null;
+      const m = { id: newId(), name: tags.title || f.name.replace(/\.[^.]+$/, ''), artist: tags.artist || '',
+        cover, order: Date.now() + i, scanned: true };
       const t = db.transaction(['meta', 'audio'], 'readwrite');
       t.objectStore('meta').put(m);
       t.objectStore('audio').put({ buf, type: f.type || 'audio/mpeg' }, m.id);
@@ -233,6 +236,82 @@ async function deleteSong(id) {
   }
   dropCover(id);
   render();
+}
+
+/* ---------- read title / artist / cover art saved inside the MP3 (ID3 tags) ---------- */
+function readTags(buf) {
+  const b = new Uint8Array(buf);
+  const out = {};
+  if (b.length < 10 || b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return out; // no "ID3" header
+  const ver = b[3], flags = b[5];
+  const syncsafe = i => ((b[i] & 127) << 21) | ((b[i + 1] & 127) << 14) | ((b[i + 2] & 127) << 7) | (b[i + 3] & 127);
+  const u32 = i => ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
+  const end = Math.min(b.length, 10 + syncsafe(6));
+  let p = 10;
+  if ((flags & 0x40) && ver >= 3) p += ver === 4 ? syncsafe(10) : u32(10) + 4; // skip extended header
+  const idLen = ver === 2 ? 3 : 4, hdr = ver === 2 ? 6 : 10;
+
+  const decode = (bytes, enc) => {
+    let label = ['windows-1252', 'utf-16le', 'utf-16be', 'utf-8'][enc] || 'utf-8';
+    if (enc === 1 && bytes[0] === 0xFE && bytes[1] === 0xFF) label = 'utf-16be';
+    return new TextDecoder(label).decode(bytes);
+  };
+  const text = f => decode(f.subarray(1), f[0]).split('\0').map(s => s.trim()).filter(Boolean).join(', ');
+  const picture = f => {
+    const enc = f[0];
+    let i, mime;
+    if (ver === 2) {
+      mime = String.fromCharCode(f[1], f[2], f[3]).toLowerCase() === 'png' ? 'image/png' : 'image/jpeg';
+      i = 4;
+    } else {
+      const z = f.indexOf(0, 1);
+      if (z < 0) return null;
+      mime = new TextDecoder().decode(f.subarray(1, z)).toLowerCase();
+      if (!mime.includes('/')) mime = mime === 'png' ? 'image/png' : 'image/jpeg';
+      i = z + 1;
+    }
+    const type = f[i++];
+    if (enc === 1 || enc === 2) { while (i + 1 < f.length && (f[i] || f[i + 1])) i += 2; i += 2; } // skip description
+    else { while (i < f.length && f[i]) i++; i++; }
+    if (i >= f.length) return null;
+    return { blob: new Blob([f.slice(i)], { type: mime }), front: type === 3 };
+  };
+
+  while (p + hdr <= end) {
+    const id = String.fromCharCode(...b.subarray(p, p + idLen));
+    if (!/^[A-Z0-9]+$/.test(id)) break; // padding reached
+    const size = ver === 2 ? (b[p + 3] << 16) | (b[p + 4] << 8) | b[p + 5] : ver === 4 ? syncsafe(p + 4) : u32(p + 4);
+    const s = p + hdr, e = s + size;
+    if (size <= 0 || e > end) break;
+    const f = b.subarray(s, e);
+    if ((id === 'TIT2' || id === 'TT2') && !out.title) out.title = text(f);
+    else if ((id === 'TPE1' || id === 'TP1') && !out.artist) out.artist = text(f);
+    else if (id === 'APIC' || id === 'PIC') {
+      const pic = picture(f);
+      if (pic && (!out.pic || pic.front)) out.pic = pic;
+    }
+    p = e;
+  }
+  if (out.pic) out.pic = out.pic.blob;
+  return out;
+}
+
+// Songs added before tag reading existed: fill in a missing artist / cover from the file once
+async function scanOldSongs() {
+  const old = songs.filter(m => !m.scanned);
+  if (!old.length) return;
+  for (const m of old) {
+    try {
+      const rec = await getAudio(m.id);
+      const tags = rec ? readTags(rec.buf) : {};
+      if (!m.artist && tags.artist) m.artist = tags.artist;
+      if (!m.cover && tags.pic) m.cover = await squareImage(tags.pic).catch(() => null);
+    } catch (e) { console.error(e); }
+    m.scanned = true;
+    await saveMeta(m);
+  }
+  render();
+  if (currentId()) setMediaSession();
 }
 
 /* ---------- covers ---------- */
@@ -504,6 +583,7 @@ document.addEventListener('pointerdown', () => {
     console.error(e);
   }
   render();
+  scanOldSongs().catch(console.error);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
